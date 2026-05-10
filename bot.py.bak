@@ -1,0 +1,304 @@
+import logging
+from datetime import timedelta
+from telegram import Update, ChatPermissions
+from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
+
+# ------------------------------------------------------------
+# إعداد التسجيل
+logging.basicConfig(
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+    level=logging.INFO
+)
+
+TOKEN = 'YOUR_BOT_TOKEN'  # ⚠️ غير التوكن هنا
+
+# تخزين مؤقت للتحذيرات (في الذاكرة – للاستخدام الجاد استخدم قاعدة بيانات)
+warnings_data = {}  # { chat_id: { user_id: count } }
+MAX_WARNS = 3  # عدد التحذيرات الافتراضي قبل الحظر التلقائي، يمكن تعديله
+
+# ------------------------------------------------------------
+# دوال المساعدة
+async def is_admin(chat_id, user_id, context: ContextTypes.DEFAULT_TYPE):
+    """التحقق من أن المستخدم مشرف أو مالك المجموعة"""
+    member = await context.bot.get_chat_member(chat_id, user_id)
+    return member.status in ['creator', 'administrator']
+
+async def restrict_user(chat_id, user_id, context, until=None):
+    """تقييد المستخدم (منع الرسائل) مؤقتًا أو دائمًا"""
+    perms = ChatPermissions(can_send_messages=False)
+    await context.bot.restrict_chat_member(chat_id, user_id, perms, until_date=until)
+
+async def unrestrict_user(chat_id, user_id, context):
+    """إعادة صلاحيات كاملة"""
+    perms = ChatPermissions(
+        can_send_messages=True,
+        can_send_media_messages=True,
+        can_send_polls=True,
+        can_send_other_messages=True,
+        can_add_web_page_previews=True,
+        can_change_info=False,
+        can_invite_users=True,
+        can_pin_messages=False
+    )
+    await context.bot.restrict_chat_member(chat_id, user_id, perms)
+
+# ------------------------------------------------------------
+# الأوامر
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("أهلاً! أنا بوت إداري متكامل. اكتب /help لعرض الأوامر.")
+
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    help_text = """
+⚙️ **الأوامر الإدارية (للمشرفين فقط):**
+/kick @username – طرد العضو
+/ban @username – حظر العضو
+/unban @username – فك الحظر
+/mute @username – كتم العضو
+/unmute @username – فك الكتم
+/warn @username – إضافة تحذير (بعد {} تحذيرات يتم الحظر تلقائيًا)
+/unwarn @username – إزالة آخر تحذير
+/warnings @username – عرض عدد التحذيرات
+
+🛡️ **حماية تلقائية:**
+- مسح الروابط من غير المشرفين
+- منع تكرار نفس الرسالة بسرعة (سبام)
+
+📝 **أوامر عامة:**
+/help – هذه القائمة
+    """.format(MAX_WARNS)
+    await update.message.reply_text(help_text, parse_mode='Markdown')
+
+async def kick(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_admin(update.effective_chat.id, update.effective_user.id, context):
+        await update.message.reply_text("هذا الأمر مخصص للمشرفين فقط.")
+        return
+    if not context.args:
+        await update.message.reply_text("استخدم الأمر: /kick @username")
+        return
+    target = context.args[0].replace('@', '')
+    try:
+        member = await update.effective_chat.get_member(f"@{target}")
+        await update.effective_chat.ban_member(member.user.id)
+        await update.message.reply_text(f"تم طرد @{target}")
+        # فك الحظر مباشرة بعد الطرد (ليتمكن من العودة برابط دعوة جديد)
+        await update.effective_chat.unban_member(member.user.id)
+    except Exception as e:
+        await update.message.reply_text(f"فشل الطرد: {e}")
+
+async def ban(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_admin(update.effective_chat.id, update.effective_user.id, context):
+        await update.message.reply_text("هذا الأمر مخصص للمشرفين فقط.")
+        return
+    if not context.args:
+        await update.message.reply_text("استخدم الأمر: /ban @username")
+        return
+    target = context.args[0].replace('@', '')
+    try:
+        member = await update.effective_chat.get_member(f"@{target}")
+        await update.effective_chat.ban_member(member.user.id)
+        await update.message.reply_text(f"تم حظر @{target}")
+    except Exception as e:
+        await update.message.reply_text(f"فشل الحظر: {e}")
+
+async def unban(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_admin(update.effective_chat.id, update.effective_user.id, context):
+        await update.message.reply_text("هذا الأمر مخصص للمشرفين فقط.")
+        return
+    if not context.args:
+        await update.message.reply_text("استخدم الأمر: /unban @username")
+        return
+    target = context.args[0].replace('@', '')
+    try:
+        # في حالة فك الحظر، user_id هو نفس الـ username (لكن ممكن يكون غائب عن المجموعة)
+        # نستخدم get_chat بدلًا عن get_member لأن المستخدم محظور
+        # ولكننا نرسل unban_chat_member بالـ user_id. نحتاج معرفته.
+        # الحل: نحضر معلومات المستخدم العلنية باستخدام resolve_chat(username)
+        user = await context.bot.get_chat(f"@{target}")
+        await update.effective_chat.unban_member(user.id)
+        await update.message.reply_text(f"تم فك حظر @{target}")
+    except Exception as e:
+        await update.message.reply_text(f"فشل فك الحظر: {e}")
+
+async def mute(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_admin(update.effective_chat.id, update.effective_user.id, context):
+        await update.message.reply_text("هذا الأمر مخصص للمشرفين فقط.")
+        return
+    if not context.args:
+        await update.message.reply_text("استخدم الأمر: /mute @username")
+        return
+    target = context.args[0].replace('@', '')
+    try:
+        member = await update.effective_chat.get_member(f"@{target}")
+        await restrict_user(update.effective_chat.id, member.user.id, context)
+        await update.message.reply_text(f"تم كتم @{target}")
+    except Exception as e:
+        await update.message.reply_text(f"فشل الكتم: {e}")
+
+async def unmute(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_admin(update.effective_chat.id, update.effective_user.id, context):
+        await update.message.reply_text("هذا الأمر مخصص للمشرفين فقط.")
+        return
+    if not context.args:
+        await update.message.reply_text("استخدم الأمر: /unmute @username")
+        return
+    target = context.args[0].replace('@', '')
+    try:
+        member = await update.effective_chat.get_member(f"@{target}")
+        await unrestrict_user(update.effective_chat.id, member.user.id, context)
+        await update.message.reply_text(f"تم إلغاء كتم @{target}")
+    except Exception as e:
+        await update.message.reply_text(f"فشل إلغاء الكتم: {e}")
+
+async def warn(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_admin(update.effective_chat.id, update.effective_user.id, context):
+        await update.message.reply_text("هذا الأمر مخصص للمشرفين فقط.")
+        return
+    if not context.args:
+        await update.message.reply_text("استخدم الأمر: /warn @username")
+        return
+    target = context.args[0].replace('@', '')
+    try:
+        member = await update.effective_chat.get_member(f"@{target}")
+        chat_id = update.effective_chat.id
+        user_id = member.user.id
+
+        if chat_id not in warnings_data:
+            warnings_data[chat_id] = {}
+        if user_id not in warnings_data[chat_id]:
+            warnings_data[chat_id][user_id] = 0
+        warnings_data[chat_id][user_id] += 1
+        warns = warnings_data[chat_id][user_id]
+
+        if warns >= MAX_WARNS:
+            await update.effective_chat.ban_member(user_id)
+            await update.message.reply_text(f"@{target} حصل على {warns} تحذيرات وتم حظره تلقائيًا.")
+            # إعادة تعيين التحذيرات
+            warnings_data[chat_id][user_id] = 0
+        else:
+            await update.message.reply_text(f"@{target} حصل على تحذير ({warns}/{MAX_WARNS})")
+    except Exception as e:
+        await update.message.reply_text(f"فشل التحذير: {e}")
+
+async def unwarn(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_admin(update.effective_chat.id, update.effective_user.id, context):
+        await update.message.reply_text("هذا الأمر مخصص للمشرفين فقط.")
+        return
+    if not context.args:
+        await update.message.reply_text("استخدم الأمر: /unwarn @username")
+        return
+    target = context.args[0].replace('@', '')
+    try:
+        member = await update.effective_chat.get_member(f"@{target}")
+        chat_id = update.effective_chat.id
+        user_id = member.user.id
+        if chat_id in warnings_data and user_id in warnings_data[chat_id] and warnings_data[chat_id][user_id] > 0:
+            warnings_data[chat_id][user_id] -= 1
+            new_count = warnings_data[chat_id][user_id]
+            await update.message.reply_text(f"تم إزالة تحذير من @{target} (المتبقي {new_count})")
+        else:
+            await update.message.reply_text(f"@{target} ليس لديه تحذيرات.")
+    except Exception as e:
+        await update.message.reply_text(f"فشل: {e}")
+
+async def warnings(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.args:
+        await update.message.reply_text("استخدم الأمر: /warnings @username")
+        return
+    target = context.args[0].replace('@', '')
+    try:
+        member = await update.effective_chat.get_member(f"@{target}")
+        chat_id = update.effective_chat.id
+        user_id = member.user.id
+        count = warnings_data.get(chat_id, {}).get(user_id, 0)
+        await update.message.reply_text(f"@{target} لديه {count} تحذير(ات).")
+    except Exception as e:
+        await update.message.reply_text(f"فشل: {e}")
+
+# ------------------------------------------------------------
+# الحمايات التلقائية
+async def anti_links(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """حذف الرسائل التي تحتوي روابط، إلا من المشرفين"""
+    if not update.message or not update.message.text:
+        return
+    # التأكد من أنه داخل مجموعة
+    if update.effective_chat.type == 'private':
+        return
+
+    user_id = update.effective_user.id
+    chat_id = update.effective_chat.id
+    # لو مشرف، اسمح بكل شيء
+    if await is_admin(chat_id, user_id, context):
+        return
+
+    # لو فيه رابط (بدائيًا أي .com أو http) – ممكن تحسينها
+    if 'http' in update.message.text or 't.me/' in update.message.text or 'www.' in update.message.text:
+        await update.message.delete()
+        await update.message.reply_text(f"@{update.effective_user.username} الروابط غير مسموح بها!")
+
+async def anti_flood(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """منع تكرار نفس الرسالة أكثر من مرة خلال فترة قصيرة"""
+    if not update.message or not update.message.text:
+        return
+    chat_id = update.effective_chat.id
+    user_id = update.effective_user.id
+    text = update.message.text
+
+    # قاموس مؤقت: { chat_id: { user_id: (last_text, timestamp) } }
+    if 'flood_cache' not in context.bot_data:
+        context.bot_data['flood_cache'] = {}
+    if chat_id not in context.bot_data['flood_cache']:
+        context.bot_data['flood_cache'][chat_id] = {}
+
+    now = update.message.date
+    user_cache = context.bot_data['flood_cache'][chat_id].get(user_id)
+
+    if user_cache:
+        last_text, last_time = user_cache
+        # لو نفس النص والفارق الزمني أقل من 5 ثواني
+        if last_text == text and (now - last_time).seconds < 5:
+            await update.message.delete()
+            await update.message.reply_text("ممنوع تكرار نفس الرسالة!")
+            return
+
+    # تحديث الكاش
+    context.bot_data['flood_cache'][chat_id][user_id] = (text, now)
+
+# ------------------------------------------------------------
+# أحداث المجموعة
+async def welcome_new_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    for member in update.message.new_chat_members:
+        await update.message.reply_text(f"أهلاً بك {member.mention_html()} في المجموعة!", parse_mode='HTML')
+
+async def goodbye_left_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(f"غادر المجموعة {update.message.left_chat_member.mention_html()}", parse_mode='HTML')
+
+# ------------------------------------------------------------
+# الدالة الرئيسية
+def main():
+    app = Application.builder().token(TOKEN).build()
+
+    # أوامر
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("help", help_command))
+    app.add_handler(CommandHandler("kick", kick))
+    app.add_handler(CommandHandler("ban", ban))
+    app.add_handler(CommandHandler("unban", unban))
+    app.add_handler(CommandHandler("mute", mute))
+    app.add_handler(CommandHandler("unmute", unmute))
+    app.add_handler(CommandHandler("warn", warn))
+    app.add_handler(CommandHandler("unwarn", unwarn))
+    app.add_handler(CommandHandler("warnings", warnings))
+
+    # حماية تلقائية (رسائل)
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, anti_links), group=1)
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, anti_flood), group=2)
+
+    # الترحيب والمغادرة
+    app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, welcome_new_member))
+    app.add_handler(MessageHandler(filters.StatusUpdate.LEFT_CHAT_MEMBER, goodbye_left_member))
+
+    print("البوت يعمل...")
+    app.run_polling()
+
+if __name__ == '__main__':
+    main()
